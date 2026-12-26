@@ -13,18 +13,26 @@ router.post("/register", async (req, res) => {
     if (typeof deviceId !== "string" || !/^[A-Za-z0-9_-]{8,80}$/.test(deviceId)) {
       return res.status(400).json({ error: "deviceId must be an app-generated identifier." });
     }
-    const safe = {
-      ownerUid: req.user.uid,
-      deviceId,
-      deviceName: String(deviceName || "Android device").slice(0, 80),
-      model: String(model || "Unknown").slice(0, 80),
-      androidVersion: String(androidVersion || "Unknown").slice(0, 40),
-      fcmToken: typeof fcmToken === "string" ? fcmToken.slice(0, 4096) : null,
-      registeredAt: getFirebaseAdmin().firestore.FieldValue.serverTimestamp(),
-      lastSeenAt: getFirebaseAdmin().firestore.FieldValue.serverTimestamp(),
-      status: "registered"
-    };
-    await db().collection("devices").doc(deviceId).set(safe, { merge: true });
+    const firestore = db();
+    const ref = firestore.collection("devices").doc(deviceId);
+    const result = await firestore.runTransaction(async tx => {
+      const existing = await tx.get(ref);
+      if (existing.exists && existing.data().ownerUid !== req.user.uid) return false;
+      const now = getFirebaseAdmin().firestore.FieldValue.serverTimestamp();
+      tx.set(ref, {
+        ownerUid: req.user.uid,
+        deviceId,
+        deviceName: String(deviceName || "Android device").slice(0, 80),
+        model: String(model || "Unknown").slice(0, 80),
+        androidVersion: String(androidVersion || "Unknown").slice(0, 40),
+        fcmToken: typeof fcmToken === "string" ? fcmToken.slice(0, 4096) : null,
+        registeredAt: existing.exists ? existing.data().registeredAt : now,
+        lastSeenAt: now,
+        status: "registered"
+      }, { merge: true });
+      return true;
+    });
+    if (!result) return res.status(409).json({ error: "This device is already linked to another account." });
     res.status(201).json({ ok: true, deviceId });
   } catch (error) {
     res.status(500).json({ error: "Could not register device." });
@@ -61,6 +69,7 @@ router.post("/:deviceId/locations/sync", async (req, res) => {
         return res.status(400).json({ error: "Invalid latitude or longitude." });
       }
       const recordedAt = Number.isFinite(p.recordedAt) ? new Date(p.recordedAt) : new Date();
+      if (Number.isNaN(recordedAt.getTime())) return res.status(400).json({ error: "Invalid recordedAt timestamp." });
       const doc = history.doc(randomUUID());
       batch.set(doc, {
         latitude: p.latitude, longitude: p.longitude,
